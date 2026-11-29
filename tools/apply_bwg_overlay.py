@@ -8,10 +8,16 @@ already merged file, and the routing result stays the same.
 
 It does not add proxy nodes, passwords, certificates, or MITM hostnames.
 Rules use the built-in PROXY policy (whatever node is selected in the app).
+
+Shadowrocket's built-in Tailscale module uses the policy name TAILSCALE.
+CGNAT 100.64.0.0/10 is removed from bypass-tun (so those packets enter the
+rule engine) and, with MagicDNS ts.net, is sent to TAILSCALE from the
+direct-head block, below the ad REJECT rules.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import sys
 from pathlib import Path
 
@@ -216,6 +222,14 @@ DIRECT_ANCHOR = "# 手工定义的 Direct 列表"
 LEGACY_START = "# 跳板机直连"
 LEGACY_END = "# adblock rules refresh time:"
 
+# Shadowrocket built-in Tailscale module. CGNAT must not be excluded from TUN
+# and must not be claimed by an earlier DIRECT/PROXY rule.
+TAILSCALE_CGNAT = "100.64.0.0/10"
+TAILSCALE_IP_RULE = "IP-CIDR,100.64.0.0/10,TAILSCALE,no-resolve"
+TAILSCALE_DOMAIN_RULE = "DOMAIN-SUFFIX,ts.net,TAILSCALE"
+_TAILSCALE_PROBE_IP = ipaddress.ip_address("100.64.1.1")
+_TAILSCALE_PROBE_HOSTS = ("ts.net", "macbook.tailnet.ts.net")
+
 
 def _suffix_hit(domain: str, suffix: str) -> bool:
     domain = domain.lower().strip(".")
@@ -348,6 +362,39 @@ def _is_managed_general_key(line: str) -> bool:
     return False
 
 
+def _rewrite_bypass_tun_line(line: str) -> str:
+    """Drop the CGNAT entry from one bypass-tun line. Other entries stay in order."""
+    eq = line.find("=")
+    if eq < 0 or line[:eq].strip() != "bypass-tun":
+        return line
+    value = line[eq + 1 :]
+    parts = value.split(",")
+    if not any(part.strip() == TAILSCALE_CGNAT for part in parts):
+        return line
+    kept = [part for part in parts if part.strip() != TAILSCALE_CGNAT]
+    new_value = ",".join(kept)
+    if value.startswith(" ") and not new_value.startswith(" "):
+        new_value = " " + new_value
+    return line[: eq + 1] + new_value
+
+
+def strip_cgnat_from_bypass_tun(lines: list[str]) -> list[str]:
+    """Remove 100.64.0.0/10 from [General] bypass-tun. Idempotent if already gone."""
+    output: list[str] = []
+    in_general = False
+    for line in lines:
+        header = line.strip()
+        if header.startswith("[") and header.endswith("]"):
+            in_general = header == "[General]"
+            output.append(line)
+            continue
+        if in_general:
+            output.append(_rewrite_bypass_tun_line(line))
+        else:
+            output.append(line)
+    return output
+
+
 def insert_general(lines: list[str]) -> list[str]:
     start, end = _find_section(lines, "[General]")
     body = [line for line in lines[start + 1 : end] if not _is_managed_general_key(line)]
@@ -413,7 +460,9 @@ def rule_blocks() -> dict[str, list[str]]:
         "IP-CIDR,10.0.0.0/8,DIRECT",
         "IP-CIDR,172.16.0.0/12,DIRECT",
         "IP-CIDR,192.168.0.0/16,DIRECT",
-        "IP-CIDR,100.64.0.0/10,DIRECT",
+        # Built-in Tailscale policy. Must stay below ad REJECT and above DIRECT/PROXY.
+        TAILSCALE_IP_RULE,
+        TAILSCALE_DOMAIN_RULE,
         "IP-CIDR,172.17.0.0/16,DIRECT",
         "DOMAIN-SUFFIX,vpc.internal,DIRECT",
         "DOMAIN-SUFFIX,lovart.ai,DIRECT",
@@ -562,6 +611,62 @@ def validate(lines: list[str], mitm_before: list[str]) -> None:
         raise SystemExit("MITM section changed")
     if "BEGIN certificate" in text or "ssl-certificate" in text:
         raise SystemExit("certificate material appeared")
+    _assert_tailscale_routes(lines)
+
+
+def _line_matches_tailscale(parts: list[str]) -> bool:
+    kind = parts[0].upper()
+    value = parts[1]
+    if kind == "IP-CIDR":
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            return False
+        return _TAILSCALE_PROBE_IP in network
+    if kind not in {"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"}:
+        return False
+    domain = value.lower()
+    for host in _TAILSCALE_PROBE_HOSTS:
+        if kind == "DOMAIN" and host == domain:
+            return True
+        if kind == "DOMAIN-SUFFIX" and (host == domain or host.endswith("." + domain)):
+            return True
+        if kind == "DOMAIN-KEYWORD" and domain in host:
+            return True
+    return False
+
+
+def _assert_tailscale_routes(lines: list[str]) -> None:
+    """TAILSCALE rules sit in direct-head, under ad REJECT, with nothing earlier claiming them."""
+    try:
+        ip_at = lines.index(TAILSCALE_IP_RULE)
+        dom_at = lines.index(TAILSCALE_DOMAIN_RULE)
+        reject_end = lines.index("# BWG-MERGE-END reject-priority")
+        direct_begin = lines.index("# BWG-MERGE-BEGIN direct-head")
+        direct_end = lines.index("# BWG-MERGE-END direct-head")
+        proxy_at = lines.index("DOMAIN-SUFFIX,google.com,PROXY")
+    except ValueError as exc:
+        raise SystemExit("tailscale routing markers missing: " + str(exc)) from exc
+    if lines.count(TAILSCALE_IP_RULE) != 1 or lines.count(TAILSCALE_DOMAIN_RULE) != 1:
+        raise SystemExit("tailscale rules are not unique")
+    if dom_at != ip_at + 1:
+        raise SystemExit("tailscale rules are not consecutive")
+    if not (reject_end < direct_begin < ip_at < dom_at < direct_end < proxy_at):
+        raise SystemExit("tailscale rules are not between ad REJECT and PROXY")
+    if any(line.strip() == "IP-CIDR,100.64.0.0/10,DIRECT" for line in lines):
+        raise SystemExit("CGNAT is still routed DIRECT")
+    for line in lines[:ip_at]:
+        parts = _split_rule(line)
+        if parts is not None and _line_matches_tailscale(parts):
+            raise SystemExit("earlier rule takes tailscale traffic: " + line)
+    in_general = False
+    for line in lines:
+        header = line.strip()
+        if header.startswith("[") and header.endswith("]"):
+            in_general = header == "[General]"
+            continue
+        if in_general and TAILSCALE_CGNAT in line:
+            raise SystemExit("general still excludes tailscale cgnat: " + line.strip())
 
 
 def apply_text(text: str) -> tuple[str, dict[str, int]]:
@@ -579,6 +684,7 @@ def apply_text(text: str) -> tuple[str, dict[str, int]]:
     lines = strip_legacy_prelude(lines)
     lines = [line.replace("稳定线路", "PROXY") for line in lines]
     lines, stats = drop_conflicting_rules(lines)
+    lines = strip_cgnat_from_bypass_tun(lines)
     lines = insert_general(lines)
     lines = insert_proxy_group(lines)
     lines = insert_rules(lines)
