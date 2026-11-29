@@ -10,7 +10,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from apply_bwg_overlay import apply_text  # noqa: E402
+from apply_bwg_overlay import (  # noqa: E402
+    TAILSCALE_CGNAT,
+    TAILSCALE_DOMAIN_RULE,
+    TAILSCALE_IP_RULE,
+    apply_text,
+    strip_cgnat_from_bypass_tun,
+)
 
 
 FIXTURE = """\
@@ -19,6 +25,7 @@ FIXTURE = """\
 ipv6 = false
 bypass-system = true
 skip-proxy = 192.168.0.0/16, 10.0.0.0/8, localhost, *.local
+bypass-tun = 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,100::/64
 dns-server = https://dns.alidns.com/dns-query, https://doh.pub/dns-query
 [Rule]
 #
@@ -162,6 +169,9 @@ def check_expectations(text: str, label: str) -> None:
         "lovart.ai": "DIRECT",
         "unknown.example": "PROXY",
         "usnews.com": "DIRECT",
+        "ts.net": "TAILSCALE",
+        "macbook.tailnet.ts.net": "TAILSCALE",
+        "notts.net": "PROXY",
     }
     for host, expected in samples.items():
         actual = first_policy(text, host=host).upper()
@@ -171,7 +181,7 @@ def check_expectations(text: str, label: str) -> None:
         "13.215.120.134": "DIRECT",
         "192.168.1.9": "DIRECT",
         "10.1.2.3": "DIRECT",
-        "100.64.1.1": "DIRECT",
+        "100.64.1.1": "TAILSCALE",
         "8.8.8.8": "PROXY",
     }
     for ip, expected in ip_samples.items():
@@ -219,6 +229,115 @@ def check_expectations(text: str, label: str) -> None:
         raise SystemExit(label + ": MITM hostname missing")
     if mitm.count("hostname") != 1:
         raise SystemExit(label + ": MITM hostname duplicated")
+    check_tailscale(text, label)
+
+
+def bypass_entries(text: str) -> list[str]:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("bypass-tun") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip() != "bypass-tun":
+            continue
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return []
+
+
+def check_tailscale(text: str, label: str) -> None:
+    """CGNAT is not excluded from TUN, and Tailscale rules win before DIRECT/PROXY."""
+    entries = bypass_entries(text)
+    if not entries:
+        raise SystemExit(label + ": missing bypass-tun")
+    if TAILSCALE_CGNAT in entries:
+        raise SystemExit(label + ": bypass-tun still excludes " + TAILSCALE_CGNAT)
+    if text.count("\n" + TAILSCALE_IP_RULE + "\n") != 1:
+        raise SystemExit(label + ": CGNAT tailscale rule count")
+    if text.count("\n" + TAILSCALE_DOMAIN_RULE + "\n") != 1:
+        raise SystemExit(label + ": ts.net tailscale rule count")
+    if "IP-CIDR,100.64.0.0/10,DIRECT" in text:
+        raise SystemExit(label + ": CGNAT still DIRECT")
+    lines = text.splitlines()
+    ip_at = lines.index(TAILSCALE_IP_RULE)
+    dom_at = lines.index(TAILSCALE_DOMAIN_RULE)
+    if dom_at != ip_at + 1:
+        raise SystemExit(label + ": tailscale rules are not consecutive")
+    if not (
+        lines.index("# BWG-MERGE-END reject-priority")
+        < lines.index("# BWG-MERGE-BEGIN direct-head")
+        < ip_at
+        < dom_at
+        < lines.index("# BWG-MERGE-END direct-head")
+        < lines.index("DOMAIN-SUFFIX,google.com,PROXY")
+    ):
+        raise SystemExit(label + ": tailscale rules left the direct-head slot")
+    probe = ipaddress.ip_address("100.64.1.1")
+    for line in lines[:ip_at]:
+        parts = split_rule(line)
+        if parts is None:
+            continue
+        kind = parts[0].upper()
+        if kind == "IP-CIDR" and probe in ipaddress.ip_network(parts[1], strict=False):
+            raise SystemExit(label + ": earlier rule takes CGNAT: " + line)
+        if kind == "DOMAIN-SUFFIX":
+            suffix = parts[1].lower()
+            host = "macbook.tailnet.ts.net"
+            if host == suffix or host.endswith("." + suffix):
+                raise SystemExit(label + ": earlier rule takes ts.net: " + line)
+        if kind == "DOMAIN-KEYWORD" and parts[1].lower() in "macbook.tailnet.ts.net":
+            raise SystemExit(label + ": earlier keyword takes ts.net: " + line)
+    if first_policy(text, ip="100.64.1.1").upper() != "TAILSCALE":
+        raise SystemExit(label + ": 100.64.1.1 is not TAILSCALE")
+    if first_policy(text, host="macbook.tailnet.ts.net").upper() != "TAILSCALE":
+        raise SystemExit(label + ": ts.net host is not TAILSCALE")
+
+
+def check_bypass_order(before: str, after: str, label: str) -> None:
+    expected = [entry for entry in bypass_entries(before) if entry != TAILSCALE_CGNAT]
+    actual = bypass_entries(after)
+    if actual != expected:
+        raise SystemExit(f"{label}: bypass-tun order changed: {actual} != {expected}")
+    if "100::/64" in bypass_entries(before) and "100::/64" not in actual:
+        raise SystemExit(label + ": 100::/64 was removed from bypass-tun")
+
+
+def check_bypass_edges() -> None:
+    samples = [
+        (
+            "[General]\nbypass-tun = 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,100::/64\n[Rule]\n",
+            "[General]\nbypass-tun = 10.0.0.0/8,127.0.0.0/8,100::/64\n[Rule]",
+        ),
+        (
+            "[General]\nbypass-tun = 100.64.0.0/10,10.0.0.0/8\n[Rule]\n",
+            "[General]\nbypass-tun = 10.0.0.0/8\n[Rule]",
+        ),
+        (
+            "[General]\nbypass-tun = 10.0.0.0/8,100.64.0.0/10\n[Rule]\n",
+            "[General]\nbypass-tun = 10.0.0.0/8\n[Rule]",
+        ),
+        (
+            "[General]\nbypass-tun = 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8\n[Rule]\n",
+            "[General]\nbypass-tun = 10.0.0.0/8, 127.0.0.0/8\n[Rule]",
+        ),
+        (
+            "[General]\nbypass-tun = 10.0.0.0/8,127.0.0.0/8,100::/64\n[Rule]\n",
+            "[General]\nbypass-tun = 10.0.0.0/8,127.0.0.0/8,100::/64\n[Rule]",
+        ),
+        (
+            "[Rule]\nbypass-tun = 10.0.0.0/8,100.64.0.0/10\n",
+            "[Rule]\nbypass-tun = 10.0.0.0/8,100.64.0.0/10",
+        ),
+    ]
+    for source, expected in samples:
+        lines = source.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        rewritten = "\n".join(strip_cgnat_from_bypass_tun(lines))
+        if rewritten != expected:
+            raise SystemExit(f"bypass-tun edge failed:\n{rewritten}\n!=\n{expected}")
+        again = "\n".join(strip_cgnat_from_bypass_tun(rewritten.split("\n")))
+        if again != rewritten:
+            raise SystemExit("bypass-tun rewrite is not idempotent:\n" + again)
 
 
 def check_real_file(path: Path) -> None:
@@ -229,7 +348,10 @@ def check_real_file(path: Path) -> None:
     twice, _stats2 = apply_text(once)
     if once != twice:
         raise SystemExit("real file overlay is not idempotent")
+    check_bypass_order(original, once, path.name)
+    check_bypass_order(once, twice, path.name + " rerun")
     check_expectations(once, path.name)
+    check_expectations(twice, path.name + " rerun")
     # Previous fork edit deleted this exact reject. It must not be silently restored,
     # and the broad google.com proxy is allowed to take it.
     if first_policy(once, host="analytics.google.com").upper() != "PROXY":
@@ -240,10 +362,16 @@ def check_real_file(path: Path) -> None:
 
 
 def main() -> int:
+    check_bypass_edges()
     once, stats = apply_text(FIXTURE)
     twice, _stats2 = apply_text(once)
     if once != twice:
         raise SystemExit("fixture overlay is not idempotent")
+    check_bypass_order(FIXTURE, once, "fixture")
+    check_bypass_order(once, twice, "fixture rerun")
+    expected_bypass = "bypass-tun = 10.0.0.0/8,127.0.0.0/8,169.254.0.0/16,100::/64"
+    if expected_bypass not in once.splitlines():
+        raise SystemExit("fixture bypass-tun line mismatch")
     if stats["ad_proxy_or_direct"] < 5:
         raise SystemExit("fixture did not remove ad proxy overrides: " + str(stats))
     if stats["google_keyword"] != 1:
